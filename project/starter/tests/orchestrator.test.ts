@@ -4,15 +4,21 @@ import {
   expect,
   vi,
   beforeEach,
-  afterEach,
 } from 'vitest';
 
 import { query } from '@anthropic-ai/claude-agent-sdk';
 
 import {
   CodeReviewOrchestrator,
-  ReviewReportSchema,
 } from '../src/orchestrator';
+
+import {
+  ReviewReportSchema,
+  ReviewReportJSONSchema,
+  type ReviewReport,
+} from '../src/types/report-types';
+
+import { zodToJsonSchema } from 'zod-to-json-schema';
 
 /**
  * Mock Claude Agent SDK
@@ -21,107 +27,48 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   query: vi.fn(),
 }));
 
-/**
- * Mock orchestrator prompt
- */
-vi.mock('./prompts/orchestrator-prompt', () => ({
-  ORCHESTRATOR_PROMPT:
-    'Coordinate security, performance and maintainability reviews.',
-}));
-
-/**
- * Mock subagent prompts
- */
-vi.mock('./prompts/security-prompt', () => ({
-  SECURITY_PROMPT:
-    'Analyze security vulnerabilities.',
-}));
-
-vi.mock('./prompts/performance-prompt', () => ({
-  PERFORMANCE_PROMPT:
-    'Analyze performance issues.',
-}));
-
-vi.mock('./prompts/maintainability-prompt', () => ({
-  MAINTAINABILITY_PROMPT:
-    'Analyze maintainability issues.',
-}));
-
 const mockedQuery = vi.mocked(query);
 
 /**
- * Mock review findings
+ * Mock successful review report.
+ *
+ * Uses the actual ReviewReportSchema.
  */
-const securityFinding = {
-  category: 'security',
-  severity: 'high',
-  title: 'SQL Injection',
-  description: 'Unsafe SQL query construction.',
-  file: 'src/database.ts',
-  line: 42,
-  recommendation: 'Use parameterized queries.',
-};
+const mockReviewReport: ReviewReport = {
+  pullRequest: {
+    owner: 'test-owner',
+    repo: 'test-repo',
+    number: 123,
+  },
 
-const performanceFinding = {
-  category: 'performance',
-  severity: 'medium',
-  title: 'Inefficient Loop',
-  description: 'Nested loop increases time complexity.',
-  file: 'src/service.ts',
-  line: 25,
-  recommendation: 'Use a Map for efficient lookup.',
-};
+  fileReviews: [],
 
-const maintainabilityFinding = {
-  category: 'maintainability',
-  severity: 'low',
-  title: 'Duplicate Code',
-  description: 'Repeated logic exists.',
-  file: 'src/utils.ts',
-  line: 18,
-  recommendation: 'Extract reusable function.',
-};
+  summary: {
+    totalFiles: 0,
+    overallScore: 85,
+    criticalIssues: 0,
+    highPriorityTests: 0,
+    refactoringOpportunities: 0,
+  },
 
-/**
- * Mock successful review report
- */
-const mockReviewReport = {
-  repository: 'test-owner/test-repo',
-  pullRequestNumber: 123,
-  summary: 'Code review completed successfully.',
-
-  findings: [
-    securityFinding,
-    performanceFinding,
-    maintainabilityFinding,
-  ],
-
-  agents: [
+  recommendations: [
     {
-      agent: 'security-reviewer',
-      status: 'success',
-      summary: 'Security review completed.',
-      findings: [securityFinding],
-      error: null,
-    },
-    {
-      agent: 'performance-reviewer',
-      status: 'success',
-      summary: 'Performance review completed.',
-      findings: [performanceFinding],
-      error: null,
-    },
-    {
-      agent: 'maintainability-reviewer',
-      status: 'success',
-      summary: 'Maintainability review completed.',
-      findings: [maintainabilityFinding],
-      error: null,
+      priority: 'medium',
+      category: 'Code Quality',
+      description: 'Improve code maintainability.',
+      files: ['src/service.ts'],
     },
   ],
 
-  totalFindings: 3,
-  overallStatus: 'issues_found',
+  metadata: {
+    analyzedAt: '2026-12-31T10:00:00.000Z',
+    duration: 1000,
+    agentVersions: {
+      'code-quality-analyzer': '1.0.0',
+      'test-coverage-analyzer': '1.0.0',
+      'refactoring-suggester': '1.0.0',
+    },
+  },
 };
 
 /**
@@ -130,13 +77,13 @@ const mockReviewReport = {
 function mockSuccessfulQuery(
   structuredOutput: unknown = mockReviewReport
 ): void {
-
   mockedQuery.mockImplementation(
     (() => ({
       async *[Symbol.asyncIterator]() {
         yield {
           type: 'result',
           subtype: 'success',
+          is_error: false,
           structured_output: structuredOutput,
         };
       },
@@ -148,13 +95,13 @@ function mockSuccessfulQuery(
  * Mock failed SDK response
  */
 function mockFailedQuery(): void {
-
   mockedQuery.mockImplementation(
     (() => ({
       async *[Symbol.asyncIterator]() {
         yield {
           type: 'result',
           subtype: 'error_during_execution',
+          is_error: true,
         };
       },
     })) as typeof query
@@ -165,28 +112,21 @@ function mockFailedQuery(): void {
  * CodeReviewOrchestrator Tests
  */
 describe('CodeReviewOrchestrator', () => {
-
   let orchestrator: CodeReviewOrchestrator;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
 
     orchestrator = new CodeReviewOrchestrator({
       githubToken: 'test-github-token',
     });
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   /**
    * CONFIGURATION TESTS
    */
   describe('Configuration', () => {
-
     it('should initialize with default options', async () => {
-
       mockSuccessfulQuery();
 
       const defaultOrchestrator =
@@ -216,19 +156,7 @@ describe('CodeReviewOrchestrator', () => {
       ).toBe(5);
     });
 
-    /**
-     * Requires rate-limit support in OrchestratorOptions.
-     */
-    it.skip(
-      'should accept custom rate limit configuration',
-      () => {
-        // Enable after implementing rateLimit options
-        // and injecting a rate limiter.
-      }
-    );
-
     it('should accept custom SDK configuration', async () => {
-
       mockSuccessfulQuery();
 
       const customOrchestrator =
@@ -252,13 +180,44 @@ describe('CodeReviewOrchestrator', () => {
         'custom-model'
       );
 
-      expect(queryArguments.options?.maxTurns).toBe(
-        15
-      );
+      expect(queryArguments.options?.maxTurns).toBe(15);
 
       expect(
         queryArguments.options?.maxBudgetUsd
       ).toBe(2);
+    });
+
+    it.skip(
+      'should accept custom rate limit configuration',
+      () => {
+        // Enable after rate-limit options are added
+        // to OrchestratorOptions.
+      }
+    );
+
+    it('should configure GitHub and ESLint MCP servers', async () => {
+      mockSuccessfulQuery();
+
+      await orchestrator.reviewPullRequest(
+        'test-owner',
+        'test-repo',
+        123
+      );
+
+      const options =
+        mockedQuery.mock.calls[0][0].options;
+
+      expect(options?.mcpServers).toHaveProperty('github');
+
+      expect(options?.mcpServers).toHaveProperty('eslint');
+
+      expect(options?.allowedTools).toContain(
+        'mcp__github__*'
+      );
+
+      expect(options?.allowedTools).toContain(
+        'mcp__eslint__*'
+      );
     });
   });
 
@@ -266,9 +225,7 @@ describe('CodeReviewOrchestrator', () => {
    * REVIEW PULL REQUEST TESTS
    */
   describe('reviewPullRequest', () => {
-
-    it('should fetch PR files from GitHub MCP', async () => {
-
+    it('should configure GitHub MCP to retrieve PR files', async () => {
       mockSuccessfulQuery();
 
       await orchestrator.reviewPullRequest(
@@ -282,23 +239,10 @@ describe('CodeReviewOrchestrator', () => {
       const queryArguments =
         mockedQuery.mock.calls[0][0];
 
-      /**
-       * Verify GitHub MCP is configured.
-       */
       expect(
         queryArguments.options?.mcpServers
       ).toHaveProperty('github');
 
-      /**
-       * Verify GitHub tools are available.
-       */
-      expect(
-        queryArguments.options?.allowedTools
-      ).toContain('mcp__github__*');
-
-      /**
-       * Verify PR information is passed.
-       */
       expect(queryArguments.prompt).toContain(
         'test-owner'
       );
@@ -307,13 +251,14 @@ describe('CodeReviewOrchestrator', () => {
         'test-repo'
       );
 
+      expect(queryArguments.prompt).toContain('123');
+
       expect(queryArguments.prompt).toContain(
-        '123'
+        'Changed files'
       );
     });
 
-    it('should spawn all 3 subagents in parallel', async () => {
-
+    it('should register all 3 subagents for parallel analysis', async () => {
       mockSuccessfulQuery();
 
       await orchestrator.reviewPullRequest(
@@ -325,48 +270,36 @@ describe('CodeReviewOrchestrator', () => {
       const queryArguments =
         mockedQuery.mock.calls[0][0];
 
-      const agents =
-        queryArguments.options?.agents;
+      const agents = queryArguments.options?.agents;
 
       expect(agents).toBeDefined();
 
-      expect(Object.keys(agents || {})).toHaveLength(
-        3
+      expect(Object.keys(agents ?? {})).toHaveLength(3);
+
+      expect(agents).toHaveProperty(
+        'code-quality-analyzer'
       );
 
       expect(agents).toHaveProperty(
-        'security-reviewer'
+        'test-coverage-analyzer'
       );
 
       expect(agents).toHaveProperty(
-        'performance-reviewer'
+        'refactoring-suggester'
       );
 
-      expect(agents).toHaveProperty(
-        'maintainability-reviewer'
-      );
-
-      /**
-       * Verify delegation tool is enabled.
-       */
       expect(
         queryArguments.options?.allowedTools
       ).toEqual(
-        expect.arrayContaining([
-          'Task',
-        ])
+        expect.arrayContaining(['Task', 'Agent'])
       );
 
-      /**
-       * Verify parallel execution instruction.
-       */
       expect(queryArguments.prompt).toContain(
         'concurrently'
       );
     });
 
     it('should aggregate results into ReviewReport', async () => {
-
       mockSuccessfulQuery();
 
       const result =
@@ -376,27 +309,26 @@ describe('CodeReviewOrchestrator', () => {
           123
         );
 
-      expect(result).toBeDefined();
+      expect(result.pullRequest).toEqual({
+        owner: 'test-owner',
+        repo: 'test-repo',
+        number: 123,
+      });
 
-      expect(result.repository).toBe(
-        'test-owner/test-repo'
-      );
+      expect(result.fileReviews).toEqual([]);
 
-      expect(result.pullRequestNumber).toBe(123);
+      expect(result.summary.totalFiles).toBe(0);
 
-      expect(result.totalFindings).toBe(3);
+      expect(result.summary.overallScore).toBe(85);
 
-      expect(result.findings).toHaveLength(3);
+      expect(result.recommendations).toHaveLength(1);
 
-      expect(result.agents).toHaveLength(3);
-
-      expect(result.overallStatus).toBe(
-        'issues_found'
+      expect(result.metadata.agentVersions).toHaveProperty(
+        'code-quality-analyzer'
       );
     });
 
     it('should validate output with Zod schema', async () => {
-
       mockSuccessfulQuery();
 
       const result =
@@ -413,52 +345,51 @@ describe('CodeReviewOrchestrator', () => {
     });
 
     it('should reject invalid structured output', async () => {
-
       mockSuccessfulQuery({
         invalid: 'response',
       });
 
-      const result =
-        await orchestrator.reviewPullRequest(
+      await expect(
+        orchestrator.reviewPullRequest(
           'test-owner',
           'test-repo',
           123
-        );
-
-      expect(result.overallStatus).toBe('failed');
-
-      expect(result.totalFindings).toBe(0);
+        )
+      ).rejects.toThrow();
     });
 
     it('should handle SDK execution failure', async () => {
-
       mockFailedQuery();
 
-      const result =
-        await orchestrator.reviewPullRequest(
+      await expect(
+        orchestrator.reviewPullRequest(
           'test-owner',
           'test-repo',
           123
-        );
-
-      expect(result.overallStatus).toBe('failed');
-
-      expect(result.findings).toHaveLength(0);
+        )
+      ).rejects.toThrow(
+        'Agent execution failed: error_during_execution'
+      );
     });
 
-    it('should remove duplicate findings', async () => {
+    it('should handle missing structured output', async () => {
+      mockSuccessfulQuery(null);
 
+      await expect(
+        orchestrator.reviewPullRequest(
+          'test-owner',
+          'test-repo',
+          123
+        )
+      ).rejects.toThrow(
+        'Claude did not return structured review output.'
+      );
+    });
+
+    it('should handle empty file reviews', async () => {
       mockSuccessfulQuery({
         ...mockReviewReport,
-
-        findings: [
-          securityFinding,
-          securityFinding,
-          performanceFinding,
-          maintainabilityFinding,
-        ],
-
-        totalFindings: 4,
+        fileReviews: [],
       });
 
       const result =
@@ -468,31 +399,16 @@ describe('CodeReviewOrchestrator', () => {
           123
         );
 
-      expect(result.totalFindings).toBe(3);
+      expect(result.fileReviews).toHaveLength(0);
 
-      expect(result.findings).toHaveLength(3);
+      expect(result.summary.totalFiles).toBe(0);
     });
 
-    it('should handle empty findings', async () => {
-
-      const emptyReport = {
+    it('should handle empty recommendations', async () => {
+      mockSuccessfulQuery({
         ...mockReviewReport,
-
-        findings: [],
-
-        agents: mockReviewReport.agents.map(
-          agent => ({
-            ...agent,
-            findings: [],
-          })
-        ),
-
-        totalFindings: 0,
-
-        overallStatus: 'passed',
-      };
-
-      mockSuccessfulQuery(emptyReport);
+        recommendations: [],
+      });
 
       const result =
         await orchestrator.reviewPullRequest(
@@ -501,33 +417,19 @@ describe('CodeReviewOrchestrator', () => {
           123
         );
 
-      expect(result.totalFindings).toBe(0);
-
-      expect(result.overallStatus).toBe('passed');
+      expect(result.recommendations).toHaveLength(0);
     });
 
-    it('should handle partial agent failure', async () => {
-
-      const partialReport = {
+    it('should normalize pull request metadata', async () => {
+      mockSuccessfulQuery({
         ...mockReviewReport,
 
-        agents: [
-          mockReviewReport.agents[0],
-
-          {
-            ...mockReviewReport.agents[1],
-            status: 'failed',
-            findings: [],
-            error: 'Agent timeout',
-          },
-
-          mockReviewReport.agents[2],
-        ],
-
-        overallStatus: 'partial',
-      };
-
-      mockSuccessfulQuery(partialReport);
+        pullRequest: {
+          owner: 'wrong-owner',
+          repo: 'wrong-repo',
+          number: 999,
+        },
+      });
 
       const result =
         await orchestrator.reviewPullRequest(
@@ -536,13 +438,14 @@ describe('CodeReviewOrchestrator', () => {
           123
         );
 
-      expect(result.overallStatus).toBe('partial');
-
-      expect(result.findings.length).toBeGreaterThan(0);
+      expect(result.pullRequest).toEqual({
+        owner: 'test-owner',
+        repo: 'test-repo',
+        number: 123,
+      });
     });
 
     it('should reject invalid PR number', async () => {
-
       await expect(
         orchestrator.reviewPullRequest(
           'test-owner',
@@ -556,8 +459,27 @@ describe('CodeReviewOrchestrator', () => {
       expect(mockedQuery).not.toHaveBeenCalled();
     });
 
-    it('should reject missing repository owner', async () => {
+    it('should reject negative PR number', async () => {
+      await expect(
+        orchestrator.reviewPullRequest(
+          'test-owner',
+          'test-repo',
+          -1
+        )
+      ).rejects.toThrow();
+    });
 
+    it('should reject decimal PR number', async () => {
+      await expect(
+        orchestrator.reviewPullRequest(
+          'test-owner',
+          'test-repo',
+          12.5
+        )
+      ).rejects.toThrow();
+    });
+
+    it('should reject missing repository owner', async () => {
       await expect(
         orchestrator.reviewPullRequest(
           '',
@@ -569,58 +491,216 @@ describe('CodeReviewOrchestrator', () => {
       );
     });
 
+    it('should reject missing repository name', async () => {
+      await expect(
+        orchestrator.reviewPullRequest(
+          'test-owner',
+          '',
+          123
+        )
+      ).rejects.toThrow(
+        'Repository name is required.'
+      );
+    });
+  });
+
+  /**
+   * SCHEMA VALIDATION TESTS
+   */
+  describe('ReviewReportSchema', () => {
+    it('should accept a valid review report', () => {
+      const result =
+        ReviewReportSchema.safeParse(mockReviewReport);
+
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject missing pullRequest', () => {
+      const { pullRequest, ...invalidReport } =
+        mockReviewReport;
+
+      const result =
+        ReviewReportSchema.safeParse(invalidReport);
+
+      expect(result.success).toBe(false);
+    });
+
+    it('should reject invalid recommendation priority', () => {
+      const result = ReviewReportSchema.safeParse({
+        ...mockReviewReport,
+
+        recommendations: [
+          {
+            priority: 'urgent',
+            category: 'Security',
+            description: 'Fix vulnerability',
+            files: ['src/app.ts'],
+          },
+        ],
+      });
+
+      expect(result.success).toBe(false);
+    });
+
+    it('should reject invalid summary values', () => {
+      const result = ReviewReportSchema.safeParse({
+        ...mockReviewReport,
+
+        summary: {
+          ...mockReviewReport.summary,
+          totalFiles: 'invalid',
+        },
+      });
+
+      expect(result.success).toBe(false);
+    });
+
+    it('should accept empty arrays', () => {
+      const result = ReviewReportSchema.safeParse({
+        ...mockReviewReport,
+        fileReviews: [],
+        recommendations: [],
+      });
+
+      expect(result.success).toBe(true);
+    });
+
+    it('should accept boundary numeric values', () => {
+      const result = ReviewReportSchema.safeParse({
+        ...mockReviewReport,
+
+        summary: {
+          totalFiles: 0,
+          overallScore: 0,
+          criticalIssues: 0,
+          highPriorityTests: 0,
+          refactoringOpportunities: 0,
+        },
+      });
+
+      expect(result.success).toBe(true);
+    });
+  });
+
+  /**
+   * JSON SCHEMA EXPORT TESTS
+   */
+  describe('JSON Schema export', () => {
+    it('should export ReviewReportJSONSchema', () => {
+      expect(ReviewReportJSONSchema).toBeDefined();
+
+      expect(ReviewReportJSONSchema).toHaveProperty(
+        'type',
+        'object'
+      );
+    });
+
+    it('should contain required report properties', () => {
+      const properties =
+        ReviewReportJSONSchema.properties as
+          Record<string, unknown>;
+
+      expect(properties).toHaveProperty('pullRequest');
+
+      expect(properties).toHaveProperty('fileReviews');
+
+      expect(properties).toHaveProperty('summary');
+
+      expect(properties).toHaveProperty(
+        'recommendations'
+      );
+
+      expect(properties).toHaveProperty('metadata');
+    });
+
+    it('should be JSON serializable', () => {
+      const serialized =
+        JSON.stringify(ReviewReportJSONSchema);
+
+      expect(serialized).toBeTruthy();
+
+      expect(() =>
+        JSON.parse(serialized)
+      ).not.toThrow();
+    });
+
+    it('should generate JSON Schema from Zod', () => {
+      const jsonSchema = zodToJsonSchema(
+        ReviewReportSchema,
+        {
+          $refStrategy: 'root',
+        }
+      );
+
+      expect(jsonSchema).toBeDefined();
+
+      expect(jsonSchema.type).toBe('object');
+    });
+
+    it('should configure SDK structured output', async () => {
+      mockSuccessfulQuery();
+
+      await orchestrator.reviewPullRequest(
+        'test-owner',
+        'test-repo',
+        123
+      );
+
+      const options =
+        mockedQuery.mock.calls[0][0].options;
+
+      expect(options?.outputFormat?.type).toBe(
+        'json_schema'
+      );
+
+      expect(options?.outputFormat).toEqual({
+        type: 'json_schema',
+        schema: ReviewReportJSONSchema,
+      });
+    });
   });
 
   /**
    * INTEGRATION TEST
    *
-   * Requires real API credentials.
-   * Skipped by default.
+   * Skipped because it requires actual API credentials.
    */
   describe('Integration', () => {
+    it.skip('should review a real small PR', async () => {
+      const githubToken =
+        process.env.GITHUB_TOKEN;
 
-    it.skip(
-      'should review a real small PR',
-      async () => {
-
-        const githubToken =
-          process.env.GITHUB_TOKEN;
-
-        if (!githubToken) {
-          throw new Error(
-            'GITHUB_TOKEN is required.'
-          );
-        }
-
-        const realOrchestrator =
-          new CodeReviewOrchestrator({
-            githubToken,
-            maxTurns: 30,
-            maxBudgetUsd: 5,
-          });
-
-        /**
-         * Replace with a suitable public PR.
-         */
-        const result =
-          await realOrchestrator.reviewPullRequest(
-            'octocat',
-            'Hello-World',
-            1
-          );
-
-        expect(result).toBeDefined();
-
-        expect(
-          result.overallStatus
-        ).not.toBe('failed');
-
-        expect(
-          result.repository
-        ).toBe('octocat/Hello-World');
+      if (!githubToken) {
+        throw new Error(
+          'GITHUB_TOKEN is required.'
+        );
       }
-    );
 
+      const realOrchestrator =
+        new CodeReviewOrchestrator({
+          githubToken,
+          maxTurns: 30,
+          maxBudgetUsd: 5,
+        });
+
+      const result =
+        await realOrchestrator.reviewPullRequest(
+          'octocat',
+          'Hello-World',
+          1
+        );
+
+      expect(result).toBeDefined();
+
+      expect(result.pullRequest).toEqual({
+        owner: 'octocat',
+        repo: 'Hello-World',
+        number: 1,
+      });
+
+      expect(
+        ReviewReportSchema.safeParse(result).success
+      ).toBe(true);
+    });
   });
-
 });
